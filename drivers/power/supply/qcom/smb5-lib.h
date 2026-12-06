@@ -120,6 +120,7 @@ enum print_reason {
 #define THERMAL_THROTTLE_VOTER		"THERMAL_THROTTLE_VOTER"
 #define VOUT_VOTER			"VOUT_VOTER"
 #define DR_SWAP_VOTER			"DR_SWAP_VOTER"
+#define SLOW_CHARGE_VOTER		"SLOW_CHARGE_VOTER"
 #define USB_SUSPEND_VOTER		"USB_SUSPEND_VOTER"
 #define CHARGER_TYPE_VOTER		"CHARGER_TYPE_VOTER"
 #define HDC_IRQ_VOTER			"HDC_IRQ_VOTER"
@@ -1126,6 +1127,9 @@ struct smb_charger {
 	int			ffc_low_tbat;
 	int			ffc_high_tbat;
 	bool			slowly_charging;
+	/* Slow charging (Settings › Battery): 5V only, limited input current */
+	bool			slow_charge;
+	int			slow_charge_icl_ua;
 	bool			already_start_step_charge_work;
 	bool			bq_input_suspend;
 
@@ -1448,6 +1452,7 @@ int smblib_get_prop_battery_charging_limited(struct smb_charger *chg,
 					union power_supply_propval *val);
 int smblib_get_prop_battery_slowly_charging(struct smb_charger *chg,
 					union power_supply_propval *val);
+void smblib_apply_slow_charge(struct smb_charger *chg);
 int smblib_set_prop_battery_slowly_charging(struct smb_charger *chg,
 					const union power_supply_propval *val);
 int smblib_get_prop_battery_bq_input_suspend(struct smb_charger *chg,

@@ -1321,6 +1321,10 @@ void smblib_hvdcp_detect_enable(struct smb_charger *chg, bool enable)
 	if (chg->hvdcp_disable || chg->pd_not_supported)
 		return;
 
+	/* no QC (9V and up) while charging slowly */
+	if (chg->slow_charge)
+		enable = false;
+
 	mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_EN_BIT;
 	rc = smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG, mask,
 						enable ? mask : 0);
@@ -3280,8 +3284,41 @@ int smblib_get_prop_battery_charging_limited(struct smb_charger *chg,
 int smblib_get_prop_battery_slowly_charging(struct smb_charger *chg,
 					union power_supply_propval *val)
 {
-	val->intval = chg->slowly_charging;
+	/*
+	 * The PD (PPS) and QC3 charge pump managers stay on 5V and the switch
+	 * charger while this reads 1, so slow charging reports it too.
+	 */
+	val->intval = chg->slowly_charging || chg->slow_charge;
 	return 0;
+}
+
+/*
+ * Slow charging: no charge pump (PPS/QC3), no QC at all, USB-PD stays on
+ * vSafe5V and the input current is limited to slow_charge_icl_ua. Turning it
+ * on while charging fast drops back to 5V at once: the charge pump managers
+ * poll the slowly charging state, and a QC charger is detected again.
+ */
+void smblib_apply_slow_charge(struct smb_charger *chg)
+{
+	if (!chg->usb_icl_votable)
+		return;
+
+	vote(chg->usb_icl_votable, SLOW_CHARGE_VOTER, chg->slow_charge,
+			chg->slow_charge_icl_ua);
+
+	if (chg->slow_charge &&
+		(chg->real_charger_type == POWER_SUPPLY_TYPE_USB_HVDCP ||
+		 chg->real_charger_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+		 chg->real_charger_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)) {
+		smblib_hvdcp_detect_enable(chg, false);
+		smblib_rerun_apsd(chg);
+	}
+
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+
+	pr_info("slow charge %d, icl %d uA\n", chg->slow_charge,
+			chg->slow_charge_icl_ua);
 }
 
 int smblib_set_prop_battery_slowly_charging(struct smb_charger *chg,
