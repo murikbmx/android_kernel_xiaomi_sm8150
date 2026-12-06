@@ -274,6 +274,65 @@ module_param_named(
 	pd_disabled, __pd_disabled, int, 0600
 );
 
+/*
+ * Slow charging, set by the vendor.lineage.health FastCharge HAL (slow_charge
+ * 1 = slow, 0 = fast) and by init from Settings (slow_charge_icl_ma).
+ */
+static struct smb_charger *slow_chg;
+/*
+ * Start out charging slowly: a charger attached at boot would otherwise get
+ * QC/PD fast charging until init restores the setting from persist (seconds
+ * later). Fast charging takes over at once when it is written.
+ */
+static bool __slow_charge = true;
+static int __slow_charge_icl_ma = 1500;
+
+static void smb5_slow_charge_update(void)
+{
+	if (!slow_chg)
+		return;
+	slow_chg->slow_charge = __slow_charge;
+	slow_chg->slow_charge_icl_ua = __slow_charge_icl_ma * 1000;
+	smblib_apply_slow_charge(slow_chg);
+}
+
+static int slow_charge_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_bool(val, kp);
+
+	if (!rc)
+		smb5_slow_charge_update();
+	return rc;
+}
+
+static int slow_charge_icl_set(const char *val, const struct kernel_param *kp)
+{
+	int ma, rc;
+
+	rc = kstrtoint(val, 0, &ma);
+	if (rc)
+		return rc;
+	if (ma < 500 || ma > 3000)
+		return -EINVAL;
+	__slow_charge_icl_ma = ma;
+	smb5_slow_charge_update();
+	return 0;
+}
+
+static const struct kernel_param_ops slow_charge_ops = {
+	.set = slow_charge_set,
+	.get = param_get_bool,
+};
+
+static const struct kernel_param_ops slow_charge_icl_ops = {
+	.set = slow_charge_icl_set,
+	.get = param_get_int,
+};
+
+module_param_cb(slow_charge, &slow_charge_ops, &__slow_charge, 0644);
+module_param_cb(slow_charge_icl_ma, &slow_charge_icl_ops,
+		&__slow_charge_icl_ma, 0644);
+
 static int __weak_chg_icl_ua = 500000;
 module_param_named(
 	weak_chg_icl_ua, __weak_chg_icl_ua, int, 0600
@@ -5785,6 +5844,10 @@ static int smb5_probe(struct platform_device *pdev)
 	if (chg->dcin_uusb_over_gpio_en && gpio_is_valid(chg->micro_usb_gpio))
 		smb_micro_usb_irq_handler(chg->micro_usb_irq, chg);
 
+	/* slow charging may have been chosen before the charger probed */
+	slow_chg = chg;
+	smb5_slow_charge_update();
+
 	pr_info("QPNP SMB5 probed successfully\n");
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 	smblib_support_liquid_feature(chg);
@@ -5806,6 +5869,7 @@ static int smb5_remove(struct platform_device *pdev)
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
 
+	slow_chg = NULL;
 	/* force enable APSD */
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
 				BC1P2_SRC_DETECT_BIT, BC1P2_SRC_DETECT_BIT);
