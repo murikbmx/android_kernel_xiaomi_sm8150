@@ -1738,6 +1738,55 @@ int qpnp_flash_led_prepare(struct led_trigger *trig, int options,
 	return rc;
 }
 
+/*
+ * Torch current to use instead of the one requested by the camera HAL, in mA
+ * (0 = off). Lets the camera provider turn the torch on directly at a chosen
+ * strength level instead of the HAL default.
+ */
+static int torch_override_ma;
+module_param(torch_override_ma, int, 0644);
+
+static void qpnp_flash_led_torch_update_live(struct flash_node_data *fnode)
+{
+	struct qpnp_flash_led *led = dev_get_drvdata(&fnode->pdev->dev);
+	int i, j, rc;
+	u8 val;
+
+	/*
+	 * A new torch current is normally picked up only when the switch is
+	 * enabled. If a switch driving this torch is already on, program the
+	 * new current right away so the brightness changes without turning
+	 * the torch off and on again.
+	 */
+	if (fnode->type != FLASH_LED_TYPE_TORCH || !fnode->current_ma)
+		return;
+
+	for (i = 0; i < led->num_snodes; i++) {
+		struct flash_switch_data *snode = &led->snode[i];
+
+		if (!snode->enabled || !(snode->led_mask & BIT(fnode->id)))
+			continue;
+
+		val = 0;
+		for (j = 0; j < led->num_fnodes; j++)
+			if (led->fnode[j].led_on &&
+					snode->led_mask & BIT(led->fnode[j].id))
+				val |= led->fnode[j].ires_idx <<
+						(led->fnode[j].id * 2);
+
+		rc = qpnp_flash_led_masked_write(led,
+				FLASH_LED_REG_IRES(led->base),
+				FLASH_LED_CURRENT_MASK, val);
+		if (!rc)
+			rc = qpnp_flash_led_masked_write(led,
+				FLASH_LED_REG_TGR_CURRENT(led->base + fnode->id),
+				FLASH_LED_CURRENT_MASK, fnode->current_reg_val);
+		if (rc < 0)
+			pr_err("Failed to update torch current, rc=%d\n", rc);
+		return;
+	}
+}
+
 static void qpnp_flash_led_brightness_set(struct led_classdev *led_cdev,
 						enum led_brightness value)
 {
@@ -1787,7 +1836,11 @@ static void qpnp_flash_led_brightness_set(struct led_classdev *led_cdev,
 				qpnp_flash_led_switch_set(g_switch_1, value > 0);
 			}
 		} else {
+			if (fnode->type == FLASH_LED_TYPE_TORCH && value > 0 &&
+					torch_override_ma > 0)
+				value = torch_override_ma;
 			qpnp_flash_led_node_set(fnode, value);
+			qpnp_flash_led_torch_update_live(fnode);
 		}
 #endif
 	}
