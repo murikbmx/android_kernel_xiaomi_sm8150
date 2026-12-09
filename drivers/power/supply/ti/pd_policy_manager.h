@@ -209,6 +209,13 @@ struct usbpd_pm {
 	/* jeita or thermal related */
 	bool jeita_triggered;
 	bool is_temp_out_fc2_range;
+	/* fixed 9V fallback for PD adapters without a usable PPS APDO */
+	struct delayed_work fixed_hv_work;
+	bool fixed_hv_running;
+	bool pd2_active;
+	int fixed_hv_pdo;
+	bool fixed_hv_selected;
+	int fixed_hv_low_vbus;
 };
 
 struct pdpm_config {
