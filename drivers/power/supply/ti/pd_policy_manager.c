@@ -48,6 +48,11 @@
 #define BUS_OVP_ALARM_THRESHOLD 9500
 #define APDO_MAX_VOLT 11000
 
+/* fixed PDO fallback: the policy engine caps fixed PDOs at 9V and 2A (18W) */
+#define FIXED_HV_PDO_MV 9000
+#define FIXED_HV_WORK_MS 2000
+#define FIXED_HV_LOW_VBUS_UV 7000000
+
 #define BUS_VOLT_INIT_UP 400
 
 #define BAT_VOLT_LOOP_LMT BATT_MAX_CHG_VOLT
@@ -1280,6 +1285,8 @@ static void usbpd_pm_workfunc(struct work_struct *work)
 	}
 }
 
+static void usbpd_pm_fixed_hv_stop(struct usbpd_pm *pdpm);
+
 static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 {
 	union power_supply_propval pval = {
@@ -1287,6 +1294,7 @@ static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 	};
 
 	cancel_delayed_work_sync(&pdpm->pm_work);
+	usbpd_pm_fixed_hv_stop(pdpm);
 
 	if (pdpm->fcc_votable)
 		vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER, false, 0);
@@ -1310,6 +1318,112 @@ static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 	usbpd_pm_move_state(pdpm, PD_PM_STATE_ENTRY);
 }
 
+/*
+ * Fixed 9V fallback. PD adapters whose PPS APDO is too weak for the charge
+ * pump (or that have no APDO at all) are otherwise left on vSafe5V, which
+ * limits them to 5V/3A. Request their fixed 9V PDO instead and charge through
+ * the switching charger; the policy engine limits it to 2A. Slow charging keeps
+ * the adapter on 5V, so drop back to PDO 1 while it is enabled.
+ */
+static int usbpd_pm_find_fixed_hv_pdo(struct usbpd_pm *pdpm)
+{
+	int i;
+
+	if (!pdpm->pd) {
+		pdpm->pd = smb_get_usbpd();
+		if (!pdpm->pd)
+			return 0;
+	}
+
+	memset(&pdpm->pdo, 0, sizeof(pdpm->pdo));
+	if (usbpd_fetch_pdo(pdpm->pd, pdpm->pdo))
+		return 0;
+
+	for (i = 0; i < PDO_MAX_NUM; i++) {
+		if (pdpm->pdo[i].type == PD_SRC_PDO_TYPE_FIXED &&
+		    pdpm->pdo[i].pos &&
+		    pdpm->pdo[i].max_volt_mv == FIXED_HV_PDO_MV)
+			return pdpm->pdo[i].pos;
+	}
+
+	return 0;
+}
+
+static void usbpd_pm_fixed_hv_workfunc(struct work_struct *work)
+{
+	struct usbpd_pm *pdpm =
+		container_of(work, struct usbpd_pm, fixed_hv_work.work);
+	union power_supply_propval val = {
+		0,
+	};
+	bool want;
+	int ret;
+
+	if (!pdpm->fixed_hv_running)
+		return;
+
+	if (!pdpm->fixed_hv_pdo)
+		pdpm->fixed_hv_pdo = usbpd_pm_find_fixed_hv_pdo(pdpm);
+
+	usbpd_pm_check_slowly_charging_enabled(pdpm);
+	want = pdpm->fixed_hv_pdo && !pdpm->sw.slowly_charging;
+
+	/* a new contract (source caps, hard reset) puts us back on vSafe5V */
+	if (pdpm->fixed_hv_selected && pdpm->usb_psy &&
+	    !power_supply_get_property(pdpm->usb_psy,
+				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &val)) {
+		if (val.intval < FIXED_HV_LOW_VBUS_UV) {
+			if (++pdpm->fixed_hv_low_vbus >= 2) {
+				pr_info("fixed 9V contract lost, vbus %d uV\n",
+					val.intval);
+				pdpm->fixed_hv_selected = false;
+				pdpm->fixed_hv_low_vbus = 0;
+			}
+		} else {
+			pdpm->fixed_hv_low_vbus = 0;
+		}
+	}
+
+	if (want != pdpm->fixed_hv_selected && pdpm->pd) {
+		ret = usbpd_select_pdo(pdpm->pd,
+				       want ? pdpm->fixed_hv_pdo : 1, 0, 0);
+		pr_info("fixed PDO fallback: select %s (pdo %d), ret %d\n",
+			want ? "9V" : "5V", want ? pdpm->fixed_hv_pdo : 1,
+			ret);
+		if (!ret) {
+			pdpm->fixed_hv_selected = want;
+			pdpm->fixed_hv_low_vbus = 0;
+		}
+	}
+
+	if (pdpm->fixed_hv_running)
+		schedule_delayed_work(&pdpm->fixed_hv_work,
+				      msecs_to_jiffies(FIXED_HV_WORK_MS));
+}
+
+static void usbpd_pm_fixed_hv_start(struct usbpd_pm *pdpm, int delay_ms)
+{
+	if (pdpm->fixed_hv_running)
+		return;
+
+	pr_info("no usable PPS APDO, trying the fixed 9V PDO\n");
+	pdpm->fixed_hv_running = true;
+	pdpm->fixed_hv_pdo = 0;
+	pdpm->fixed_hv_selected = false;
+	pdpm->fixed_hv_low_vbus = 0;
+	schedule_delayed_work(&pdpm->fixed_hv_work,
+			      msecs_to_jiffies(delay_ms));
+}
+
+static void usbpd_pm_fixed_hv_stop(struct usbpd_pm *pdpm)
+{
+	pdpm->fixed_hv_running = false;
+	cancel_delayed_work_sync(&pdpm->fixed_hv_work);
+	pdpm->fixed_hv_pdo = 0;
+	pdpm->fixed_hv_selected = false;
+	pdpm->fixed_hv_low_vbus = 0;
+}
+
 static void usbpd_pd_contact(struct usbpd_pm *pdpm, bool connected)
 {
 	pdpm->pd_active = connected;
@@ -1320,6 +1434,8 @@ static void usbpd_pd_contact(struct usbpd_pm *pdpm, bool connected)
 		usbpd_pm_evaluate_src_caps(pdpm);
 		if (pdpm->pps_supported)
 			schedule_delayed_work(&pdpm->pm_work, 0);
+		else
+			usbpd_pm_fixed_hv_start(pdpm, 0);
 	} else {
 		usbpd_pm_disconnect(pdpm);
 	}
@@ -1336,6 +1452,8 @@ static void usbpd_pps_non_verified_contact(struct usbpd_pm *pdpm,
 		usbpd_pm_evaluate_src_caps(pdpm);
 		if (pdpm->pps_supported)
 			schedule_delayed_work(&pdpm->pm_work, 5 * HZ);
+		else
+			usbpd_pm_fixed_hv_start(pdpm, 5000);
 	} else {
 		usbpd_pm_disconnect(pdpm);
 	}
@@ -1408,6 +1526,15 @@ static void usb_psy_change_work(struct work_struct *work)
 		usbpd_pps_non_verified_contact(pdpm, true);
 	else if (pdpm->pd_active && !val.intval)
 		usbpd_pd_contact(pdpm, false);
+	else if (!pdpm->pd_active && !pdpm->pd2_active &&
+		 val.intval == POWER_SUPPLY_PD_ACTIVE) {
+		/* PD 2.0 adapter (no APDO): fixed PDOs only */
+		pdpm->pd2_active = true;
+		usbpd_pm_fixed_hv_start(pdpm, 5000);
+	} else if (pdpm->pd2_active && val.intval != POWER_SUPPLY_PD_ACTIVE) {
+		pdpm->pd2_active = false;
+		usbpd_pm_fixed_hv_stop(pdpm);
+	}
 out:
 	pdpm->psy_change_running = false;
 }
@@ -1537,6 +1664,7 @@ static int usbpd_pm_probe(struct platform_device *pdev)
 	INIT_WORK(&pdpm->cp_psy_change_work, cp_psy_change_work);
 	INIT_WORK(&pdpm->usb_psy_change_work, usb_psy_change_work);
 	INIT_DELAYED_WORK(&pdpm->pm_work, usbpd_pm_workfunc);
+	INIT_DELAYED_WORK(&pdpm->fixed_hv_work, usbpd_pm_fixed_hv_workfunc);
 
 	pdpm->nb.notifier_call = usbpd_psy_notifier_cb;
 	power_supply_reg_notifier(&pdpm->nb);
@@ -1548,6 +1676,8 @@ static int usbpd_pm_remove(struct platform_device *pdev)
 {
 	power_supply_unreg_notifier(&__pdpm->nb);
 	cancel_delayed_work(&__pdpm->pm_work);
+	__pdpm->fixed_hv_running = false;
+	cancel_delayed_work_sync(&__pdpm->fixed_hv_work);
 	cancel_work(&__pdpm->cp_psy_change_work);
 	cancel_work(&__pdpm->usb_psy_change_work);
 
