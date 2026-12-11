@@ -13,6 +13,7 @@
  *
  */
 
+#include <linux/cache.h>
 #include <linux/module.h>
 #include <asm/cacheflush.h>
 #include <soc/qcom/scm.h>
@@ -24,8 +25,20 @@ unsigned int storage_type = SDCC_CE;
 
 #define ICE_BUFFER_SIZE 128
 
-static uint8_t ice_buffer[ICE_BUFFER_SIZE];
-static uint8_t secret_buffer[32];
+/*
+ * TZ reads and writes these through physical memory, so each must sit alone
+ * in its own cache lines. If a line is shared with another variable that the
+ * CPU writes meanwhile, the clean that dmac_inv_range() does on a partial line
+ * writes the stale cached bytes back over what TZ wrote: the raw secret then
+ * reads back as the zeros set before the call, and the CE key gets the wrong
+ * identifier, so the user's CE storage can no longer be unlocked.
+ */
+#define SECRET_BUFFER_SIZE 32
+
+static uint8_t ice_buffer[ALIGN(ICE_BUFFER_SIZE, ARCH_DMA_MINALIGN)]
+	__aligned(ARCH_DMA_MINALIGN);
+static uint8_t secret_buffer[ALIGN(SECRET_BUFFER_SIZE, ARCH_DMA_MINALIGN)]
+	__aligned(ARCH_DMA_MINALIGN);
 
 int crypto_qti_program_key(struct crypto_vops_qti_entry *ice_entry,
 			   const struct blk_crypto_key *key,
@@ -97,6 +110,10 @@ int crypto_qti_tz_raw_secret(const u8 *wrapped_key,
 
 	struct scm_desc desc = {0};
 	char *tzbuf_key, *secret_key;
+
+	if (wrapped_key_size > ICE_BUFFER_SIZE ||
+	    secret_size > SECRET_BUFFER_SIZE)
+		return -EINVAL;
 
 	tzbuf_key = ice_buffer;
 	secret_key = secret_buffer;
